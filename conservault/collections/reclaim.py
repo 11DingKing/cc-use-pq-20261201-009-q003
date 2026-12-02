@@ -4,6 +4,7 @@ import os
 import stat
 
 from .. import codec as c
+from ..files import fingerprint as fp
 from ..files import safeio
 from ..files.vault import TEMP
 from ..registry import audit
@@ -15,7 +16,7 @@ MAX_SAMPLE = 45
 def protected_digests(desk):
     mentioned = set()
     for row in desk.list("SELECT spec FROM tray WHERE state='queued'"):
-        mentioned.update(file["digest"] for file in c.decode(row["spec"])["files"])
+        mentioned.update(fp.canonical(file["digest"]) for file in c.decode(row["spec"])["files"])
     return mentioned
 
 

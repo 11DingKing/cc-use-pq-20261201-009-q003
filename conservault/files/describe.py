@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from .. import codec as c
+from . import fingerprint as fp
 from . import manifest, safeio
 
 
@@ -27,15 +28,18 @@ def outline(value):
     return form
 
 
-def produce(raw, directory):
+def produce(raw, directory, fingerprint_format=fp.FORMAT_HEX):
     form = outline(raw)
     expected = {file["path"] for file in form["files"]}
     with safeio.open_root(directory) as folder:
         material = safeio.read_tree(folder, permitted=expected)
+    manifest_format = fp.MANIFEST_FORMAT[fingerprint_format]
     entries = [{
-        **file, "digest": material[file["path"]].digest, "length": material[file["path"]].size,
+        **file,
+        "digest": fp.render(material[file["path"]].digest, fingerprint_format),
+        "length": material[file["path"]].size,
     } for file in form["files"]]
-    statement = manifest.declaration({**form, "format": 1, "files": entries})
+    statement = manifest.declaration({**form, "format": manifest_format, "files": entries})
     for row in statement["files"]:
         if row["classification"] == "preview":
             manifest.preview_data(row, material[row["path"]])

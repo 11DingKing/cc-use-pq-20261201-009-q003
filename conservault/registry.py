@@ -10,7 +10,8 @@ from pathlib import Path
 from . import codec as c
 from .files import safeio
 
-VERSION = 902
+VERSION = 903
+LEGACY_VERSION = 902
 DB = "catalog.sqlite"
 
 
@@ -67,14 +68,30 @@ class Registry:
         db = self.open(create=True)
         try:
             value = db.execute("PRAGMA user_version").fetchone()[0]
-            c.required(value in (0, VERSION), "wrong_database", "保管目录的数据库版本无效")
+            c.required(value in (0, LEGACY_VERSION, VERSION), "wrong_database", "保管目录的数据库版本无效")
             db.execute("PRAGMA journal_mode=WAL")
             schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
             db.executescript("BEGIN IMMEDIATE;\n" + schema)
+            self.upgrade_columns(db, value)
             db.execute(f"PRAGMA user_version={VERSION}")
             db.commit()
         finally:
             db.close()
+
+    @staticmethod
+    def upgrade_columns(db, previous_version):
+        """为旧版索引补齐指纹迁移所需列；历史封存事实保持原值。"""
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(revision)")}
+        if "digest_format" not in columns:
+            db.execute("ALTER TABLE revision ADD COLUMN digest_format TEXT NOT NULL DEFAULT 'sha256-hex'")
+        if "content_token" not in columns:
+            # 旧版本清单只有 format 1 裸摘要，其封存指纹就是跨表示内容令牌。
+            db.execute("ALTER TABLE revision ADD COLUMN content_token TEXT NOT NULL DEFAULT ''")
+            db.execute("UPDATE revision SET content_token=fingerprint WHERE content_token=''")
+        if previous_version in (0, LEGACY_VERSION):
+            db.execute(
+                "INSERT OR IGNORE INTO vault_setting(key,value) VALUES('fingerprint_write_mode','dual')"
+            )
 
     @contextmanager
     def transaction(self, now, *, writable=True):

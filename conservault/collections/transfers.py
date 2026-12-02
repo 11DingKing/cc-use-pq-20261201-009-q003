@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from .. import codec as c
+from ..files import fingerprint as fp
 from ..files import packaging, safeio
 from ..files.vault import PACKET_LIMIT
 from ..registry import audit
@@ -33,10 +34,17 @@ def check_access(desk, actor, entry):
     return packet, chosen
 
 
+def revision_digest_format(desk, packet):
+    row = desk.row("SELECT digest_format FROM revision WHERE item=? AND number=?",
+                   (packet["item"], packet["revision"]))
+    return row["digest_format"] if row is not None else fp.FORMAT_HEX
+
+
 def prepare(desk, vault, actor, export_id):
     old = lookup(desk, export_id)
     packet, chosen = check_access(desk, actor, old)
-    ready = packaging.bundle(packet, chosen, vault)
+    digest_format = revision_digest_format(desk, packet)
+    ready = packaging.bundle(packet, chosen, vault, digest_format)
     sampled = vault.cache_packet(export_id, ready)
     if old["state"] == "ready":
         c.required(sampled.digest == old["digest"] and sampled.size == old["length"], "packet_integrity",
@@ -44,15 +52,17 @@ def prepare(desk, vault, actor, export_id):
         return {**dict(old), "replayed": True}
     desk.run("UPDATE export SET state='ready',completed_at=?,digest=?,length=? WHERE id=?",
              (desk.now, sampled.digest, sampled.size, export_id))
-    audit(desk, "export_prepared", actor, export_id, {"digest": sampled.digest})
+    audit(desk, "export_prepared", actor, export_id, {"digest": sampled.digest,
+                                                      "fingerprint_format": digest_format})
     return {**dict(lookup(desk, export_id)), "replayed": False}
 
 
-def verified_file(vault, record, packet, chosen):
+def verified_file(desk, vault, record, packet, chosen):
     cached = vault.packet_status(record["id"])
     c.required(cached is not None and cached.digest == record["digest"] and cached.size == record["length"],
                "packet_integrity", "交付包缺失或指纹与确认不一致")
-    packaging.check_archive(cached.bytes_, packaging.content_manifest(packet, chosen))
+    digest_format = revision_digest_format(desk, packet)
+    packaging.check_archive(cached.bytes_, packaging.content_manifest(packet, chosen, digest_format))
     return cached
 
 
@@ -61,8 +71,8 @@ def issue(desk, vault, actor, export_id, out):
     packet, chosen = check_access(desk, actor, entry)
     c.required(entry["state"] == "ready", "not_ready", "交付包还未核验完成")
     for item in chosen:
-        vault.check_blob(item["digest"], item["length"])
-    cached = verified_file(vault, entry, packet, chosen)
+        vault.check_blob(fp.canonical(item["digest"]), item["length"])
+    cached = verified_file(desk, vault, entry, packet, chosen)
     filename = vault.packet_name(export_id)
     created = True
     if not safeio.exists_at(out, filename):

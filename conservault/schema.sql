@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS revision (
   item TEXT NOT NULL REFERENCES item(code), number INTEGER NOT NULL, parent INTEGER NOT NULL,
   identity TEXT NOT NULL, submitted_by TEXT NOT NULL REFERENCES staff(name), tick INTEGER NOT NULL,
   reason TEXT NOT NULL, fingerprint TEXT NOT NULL,
+  digest_format TEXT NOT NULL DEFAULT 'sha256-hex' CHECK(digest_format IN ('sha256-hex','sha256-algid')),
+  content_token TEXT NOT NULL,
   PRIMARY KEY(item,number), UNIQUE(item,identity)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS material (
@@ -92,4 +94,53 @@ CREATE TABLE IF NOT EXISTS scrub_member (
   run TEXT NOT NULL REFERENCES scrub(id), digest TEXT NOT NULL REFERENCES blob(digest),
   length INTEGER NOT NULL, verdict TEXT CHECK(verdict IN ('verified','unhealthy','held')),
   inspected INTEGER, condition INTEGER REFERENCES condition(id), PRIMARY KEY(run,digest)
+) STRICT;
+
+-- 指纹格式迁移：每个内容对象一条持久的新格式完整性凭证。
+-- digest 始终是裸 SHA-256 主键；fingerprint 是带算法标识的新表示。
+CREATE TABLE IF NOT EXISTS fingerprint_credential (
+  digest TEXT PRIMARY KEY REFERENCES blob(digest),
+  scheme TEXT NOT NULL CHECK(scheme IN ('sha256-algid')),
+  fingerprint TEXT NOT NULL UNIQUE,
+  length INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('verified','awaiting_review')),
+  reason TEXT,
+  created_run TEXT REFERENCES migration_run(id),
+  verified_run TEXT REFERENCES migration_run(id),
+  established_at INTEGER NOT NULL,
+  verified_at INTEGER,
+  reviewed_by TEXT REFERENCES staff(name),
+  review_evidence TEXT,
+  reviewed_at INTEGER,
+  updated_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS credential_by_status ON fingerprint_credential(status,digest);
+
+CREATE TABLE IF NOT EXISTS migration_run (
+  id TEXT PRIMARY KEY,
+  item TEXT REFERENCES item(code),
+  actor TEXT NOT NULL REFERENCES staff(name),
+  scheme TEXT NOT NULL,
+  fingerprint_format TEXT NOT NULL,
+  created INTEGER NOT NULL,
+  completed INTEGER,
+  capture_through TEXT,
+  note TEXT
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS migration_member (
+  run TEXT NOT NULL REFERENCES migration_run(id),
+  digest TEXT NOT NULL REFERENCES blob(digest),
+  length INTEGER NOT NULL,
+  verdict TEXT CHECK(verdict IN ('verified','missing','changed','read_error')),
+  inspected INTEGER,
+  held_at_check INTEGER NOT NULL DEFAULT 0 CHECK(held_at_check IN (0,1)),
+  reason TEXT,
+  PRIMARY KEY(run,digest)
+) STRICT;
+CREATE INDEX IF NOT EXISTS migration_member_pending ON migration_member(run,digest) WHERE verdict IS NULL;
+
+CREATE TABLE IF NOT EXISTS vault_setting (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
 ) STRICT;

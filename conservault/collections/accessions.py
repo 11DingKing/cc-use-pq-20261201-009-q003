@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from .. import codec as c
+from ..files import fingerprint as fp
 from ..files import manifest
 from ..registry import audit
 from . import staff
@@ -86,16 +87,27 @@ def admit(desk, vault, actor, document, data):
     code, identity = document["item"], document["submission"]
     record = require_open(desk, code)
     digest = c.checksum(document)
+    digest_format = fp.statement_format(document)
+    token = fp.content_token(document)
     previous = desk.row("SELECT * FROM revision WHERE item=? AND identity=?", (code, identity))
     if previous:
-        c.required(previous["fingerprint"] == digest and previous["submitted_by"] == actor,
-                   "submission_conflict", "申报编号已有不同版本")
-        return {"revision": previous["number"], "fingerprint": digest, "replayed": True}
+        if previous["fingerprint"] == digest and previous["submitted_by"] == actor:
+            return {"revision": previous["number"], "fingerprint": digest, "replayed": True}
+        # 仅指纹表示方式不同（裸摘要 vs 算法标识）时，仍指向同一项保管决定。
+        if previous["content_token"] == token and previous["submitted_by"] == actor:
+            audit(desk, "revision_representation_replayed", actor, code, {
+                "revision": previous["number"], "from_format": previous["digest_format"],
+                "to_format": digest_format, "fingerprint": previous["fingerprint"],
+            })
+            return {"revision": previous["number"], "fingerprint": previous["fingerprint"],
+                    "content_token": token, "digest_format": previous["digest_format"],
+                    "replayed": True, "representation_replayed": True}
+        raise c.Error("submission_conflict", "申报编号已有不同版本")
     c.required(document["parent"] == record["head"], "stale_parent", "档案已经封存后续版本",
                current=record["head"])
     number = c.sequence(record["head"] + 1)
     for row in document["files"]:
-        reference = row["digest"]
+        reference = fp.canonical(row["digest"])
         found = desk.row("SELECT * FROM blob WHERE digest=?", (reference,))
         if found and found["held"]:
             raise c.Error("blob_held", "材料引用正在隔离的内容", digest=reference)
@@ -107,17 +119,26 @@ def admit(desk, vault, actor, document, data):
             "ON CONFLICT(digest) DO UPDATE SET restricted=max(blob.restricted,excluded.restricted)",
             (reference, store.size, restricted, desk.now),
         )
-    desk.run("INSERT INTO revision VALUES (?,?,?,?,?,?,?,?)",
-             (code, number, document["parent"], identity, actor, desk.now, document["reason"], digest))
+    desk.run(
+        "INSERT INTO revision(item,number,parent,identity,submitted_by,tick,reason,fingerprint,"
+        "digest_format,content_token) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (code, number, document["parent"], identity, actor, desk.now, document["reason"],
+         digest, digest_format, token),
+    )
     for row in document["files"]:
         desk.run("INSERT INTO material VALUES (?,?,?,?,?,?,?)",
-                 (code, number, row["path"], row["classification"], row["digest"], row["derived_from"], row["display"]))
+                 (code, number, row["path"], row["classification"], fp.canonical(row["digest"]),
+                  row["derived_from"], row["display"]))
     desk.run("UPDATE item SET head=? WHERE code=?", (number, code))
-    audit(desk, "revision_admitted", actor, code, {"revision": number, "files": len(document["files"]), "fingerprint": digest})
-    return {"revision": number, "fingerprint": digest, "replayed": False}
+    audit(desk, "revision_admitted", actor, code, {"revision": number, "files": len(document["files"]),
+                                                    "fingerprint": digest, "digest_format": digest_format})
+    return {"revision": number, "fingerprint": digest, "digest_format": digest_format,
+            "content_token": token, "replayed": False}
 
 
 def intake(registry, vault, actor, raw, source, now):
     document, data = manifest.load(raw, source)
     with registry.transaction(now) as desk:
+        from . import migration
+        migration.enforce_new_writes(desk, document)
         return admit(desk, vault, actor, document, data)

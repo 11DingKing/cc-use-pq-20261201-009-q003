@@ -6,6 +6,7 @@ import stat
 import zipfile
 
 from .. import codec as c
+from . import fingerprint as fp
 from . import safeio
 
 SUM_FILES = safeio.MAX_ITEMS + 1
@@ -21,9 +22,9 @@ def entry_info(name):
     return info
 
 
-def content_manifest(packet, chosen):
+def content_manifest(packet, chosen, digest_format=fp.FORMAT_HEX):
     envelope = {
-        "format": 1, "item": packet["item"], "revision": packet["revision"],
+        "format": fp.MANIFEST_FORMAT[digest_format], "item": packet["item"], "revision": packet["revision"],
         "audience": packet["audience"], "packet": packet["id"],
         "files": [],
     }
@@ -31,16 +32,18 @@ def content_manifest(packet, chosen):
         keys = ["path", "length", "digest", "display", "classification"]
         if packet["audience"] == "archive":
             keys.append("derived_from")
-        envelope["files"].append({key: file[key] for key in keys})
+        row = {key: file[key] for key in keys}
+        row["digest"] = fp.render(fp.canonical(file["digest"]), digest_format)
+        envelope["files"].append(row)
     return envelope
 
 
-def bundle(packet, chosen, vault):
-    envelope = content_manifest(packet, chosen)
+def bundle(packet, chosen, vault, digest_format=fp.FORMAT_HEX):
+    envelope = content_manifest(packet, chosen, digest_format)
     with io.BytesIO() as buffer, zipfile.ZipFile(buffer, "w") as archive:
         archive.writestr(entry_info(INDEX), c.encode(envelope) + b"\n")
         for item in chosen:
-            raw = vault.check_blob(item["digest"], item["length"])
+            raw = vault.check_blob(fp.canonical(item["digest"]), item["length"])
             archive.writestr(entry_info(item["path"]), raw)
         archive.close()
         return buffer.getvalue()
@@ -52,7 +55,7 @@ def check_archive(data, expected):
             actual = archive.infolist()
             c.required(0 < len(actual) <= SUM_FILES, "archive_layout", "交付包项目数异常")
             wanted = {INDEX: (None, None)}
-            wanted.update({row["path"]: (row["length"], row["digest"]) for row in expected["files"]})
+            wanted.update({row["path"]: (row["length"], fp.canonical(row["digest"])) for row in expected["files"]})
             names = [entry.filename for entry in actual]
             c.required(len(names) == len(wanted) and set(names) == set(wanted), "archive_layout", "交付包清单不匹配")
             for entry in actual:

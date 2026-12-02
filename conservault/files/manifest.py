@@ -5,18 +5,20 @@ import unicodedata
 from pathlib import PurePosixPath
 
 from .. import codec as c
+from . import fingerprint as fp
 from . import safeio
 
 CLASSES = ("scan", "preview", "provenance")
 DRAFT = "draft"
 FORMAT = 1
+FORMATS = (1, 2)
 PREVIEW_LIMIT = 256 * 1024
 
 
 def entry(value):
     row = c.data_object(value, {
         "path": safeio.relative, "classification": c.options(*CLASSES),
-        "digest": c.sha, "length": c.integer(1, safeio.MAX_FILE),
+        "digest": fp.parse_digest, "length": c.integer(1, safeio.MAX_FILE),
         "display": c.text(160),
         "derived_from": c.Optional(lambda value: None if value is None else safeio.relative(value), None),
     })
@@ -35,10 +37,14 @@ def entry(value):
 
 def declaration(raw):
     packet = c.data_object(raw, {
-        "format": c.integer(FORMAT, FORMAT), "item": c.identifier,
+        "format": c.integer(FORMAT, 2), "item": c.identifier,
         "parent": c.cursor, "submission": c.identifier, "reason": c.text(240),
         "files": c.array(entry, 1, safeio.MAX_ITEMS, unique=True),
     })
+    expected_format = fp.FORMAT_BY_MANIFEST[packet["format"]]
+    for item in packet["files"]:
+        c.required(fp.representation(item["digest"]) == expected_format, "fingerprint_format",
+                   "清单 format 与指纹表示不一致", path=item["path"], format=packet["format"])
     seen = {}
     for item in packet["files"]:
         folded = item["path"].casefold()
@@ -93,7 +99,7 @@ def load(raw, root):
         content = safeio.read_tree(folder, permitted=wanted)
     for row in document["files"]:
         item = content[row["path"]]
-        if (item.digest, item.size) != (row["digest"], row["length"]):
+        if (item.digest, item.size) != (fp.canonical(row["digest"]), row["length"]):
             raise c.Error("file_mismatch", "实际文件与所申报的内容不符", path=row["path"])
         if row["classification"] == "preview":
             preview_data(row, item)

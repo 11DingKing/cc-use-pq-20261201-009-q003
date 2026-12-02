@@ -3,13 +3,15 @@ from __future__ import annotations
 from pathlib import Path
 
 from .. import codec as c
+from ..files import fingerprint as fp
 from ..files import safeio
 from ..registry import audit
 from . import accessions, staff
 
 
 def object_record(desk, digest):
-    value = desk.row("SELECT * FROM blob WHERE digest=?", (c.sha(digest),))
+    digest = fp.canonical(digest)
+    value = desk.row("SELECT * FROM blob WHERE digest=?", (digest,))
     if value is None:
         raise c.Error("blob_missing", "未登记此内容指纹")
     return value
@@ -21,6 +23,7 @@ def current(desk, digest):
 
 def hold(desk, actor, digest, reason):
     staff.require(desk, actor, "curator", "reviewer")
+    digest = fp.canonical(digest)
     blob = object_record(desk, digest)
     open_case = current(desk, digest)
     if open_case:
@@ -70,6 +73,7 @@ def restoration_file(path: Path, digest, length):
 
 def restore(desk, vault, actor, digest, evidence_ref, source: Path | None = None):
     staff.require(desk, actor, "curator", "reviewer")
+    digest = fp.canonical(digest)
     record = object_record(desk, digest)
     case = current(desk, digest)
     if case is None:
@@ -91,6 +95,7 @@ def restore(desk, vault, actor, digest, evidence_ref, source: Path | None = None
 
 def impact(desk, actor, digest, *, after, limit):
     staff.require(desk, actor, "curator", "reviewer")
+    digest = fp.canonical(digest)
     row = object_record(desk, digest)
     positions = desk.list(
         "SELECT m.item,m.revision,m.path,m.classification,i.head,i.frozen "

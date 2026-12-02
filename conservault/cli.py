@@ -10,8 +10,9 @@ from pathlib import Path
 
 from . import codec as c
 from .collections import accessions, chronicle, condition, diagnosis, exposure, handoff, permissions, reclaim
-from .collections import reconcile, scrub, staff, transfers, tray
+from .collections import reconcile, scrub, staff, transfers, tray, migration
 from .files import checkpoint, compare_index, custody, describe, safeio
+from .files import fingerprint as fp
 from .files.vault import PACKET_LIMIT, Vault
 from .registry import Registry
 
@@ -42,6 +43,7 @@ class Flag:
 
 IDENTIFIER = arg_type(c.identifier)
 DIGEST = arg_type(c.sha)
+DIGEST_REF = arg_type(fp.canonical)
 RELATIVE = arg_type(safeio.relative)
 NOTE = arg_type(c.text(240))
 NUMBER = numeric(c.sequence)
@@ -51,7 +53,7 @@ ITEM = Flag("item", type=IDENTIFIER)
 AT = Flag("--item", type=IDENTIFIER)
 REV = Flag("revision", type=NUMBER)
 CODE = Flag("code", type=IDENTIFIER)
-HASH = Flag("digest", type=DIGEST)
+HASH = Flag("digest", type=DIGEST_REF)
 REASON = Flag("reason", type=NOTE)
 FORM = Flag("--input", required=True, help="UTF-8 JSON 文件，- 读取标准输入")
 SOURCE = Flag("--source", required=True, type=Path)
@@ -59,8 +61,21 @@ FOLDER = Flag("--directory", required=True, type=Path)
 LIM = Flag("--limit", type=numeric(LIMIT), default=25)
 AFTER = Flag("--after", type=OFFSET, default=0)
 NEXT_CODE = Flag("--after", type=IDENTIFIER)
-NEXT_DIGEST = Flag("--after", type=DIGEST)
+NEXT_DIGEST = Flag("--after", type=DIGEST_REF)
 THROUGH = Flag("--through", type=OFFSET)
+FP_FORMAT = Flag("--fingerprint-format", choices=("hex", "algid"), default="hex")
+ITEM_POS_OPT = Flag("item", type=IDENTIFIER, nargs="?")
+ITEM_OPTION = Flag("--item", type=IDENTIFIER, dest="item_option")
+EVIDENCE = Flag("--evidence", required=True, type=NOTE)
+RECHECK_EVIDENCE = Flag("evidence", type=NOTE, nargs="?")
+EVIDENCE_OPTION = Flag("--evidence", type=NOTE, dest="evidence_option")
+STEP_LIMIT_POS = Flag("step_limit", type=numeric(LIMIT), nargs="?", default=None)
+MIG_STATE = Flag("--state", choices=("verified", "awaiting_review"))
+ROLLBACK = Flag("--rollback", action="store_true")
+CUTOVER_REASON = Flag("--reason", type=NOTE)
+LEDGER_OUTPUT = Flag("--output", type=Path, required=True)
+LEDGER_VAULT = Flag("--vault", type=Path)
+LEDGER_SHA = Flag("--sha256", type=DIGEST)
 
 
 def payload(path):
@@ -177,6 +192,72 @@ ACTIONS = {
     "scrub-status": Action(lambda t, v, a: scrub.results(t, a.actor, a.code, a.after or "", a.limit, a.verdict),
                            (CODE, NEXT_DIGEST, LIM, Flag("--verdict", choices=("verified", "held", "unhealthy"))),
                            "查看检查覆盖及历史判定"),
+    "migration-begin": Action(
+        lambda t, v, a: migration.begin(t, a.actor, a.code, a.item if a.item is not None else a.item_option),
+        (CODE, ITEM_POS_OPT, ITEM_OPTION), "建立可分批续跑的指纹迁移范围", "write"),
+    "migrate-begin": Action(
+        lambda t, v, a: migration.begin(t, a.actor, a.code, a.item if a.item is not None else a.item_option),
+        (CODE, ITEM_POS_OPT, ITEM_OPTION), "建立可分批续跑的指纹迁移范围", "write"),
+    "migration-start": Action(
+        lambda t, v, a: migration.begin(t, a.actor, a.code, a.item if a.item is not None else a.item_option),
+        (CODE, ITEM_POS_OPT, ITEM_OPTION), "建立可分批续跑的指纹迁移范围", "write"),
+    "migrate-start": Action(
+        lambda t, v, a: migration.begin(t, a.actor, a.code, a.item if a.item is not None else a.item_option),
+        (CODE, ITEM_POS_OPT, ITEM_OPTION), "建立可分批续跑的指纹迁移范围", "write"),
+    "migration-step": Action(lambda t, v, a: migration.advance(
+        t, v, a.actor, a.code, a.step_limit if a.step_limit is not None else a.limit),
+                             (CODE, STEP_LIMIT_POS, LIM), "实读实物并签发一批新格式指纹", "write"),
+    "migrate-step": Action(lambda t, v, a: migration.advance(
+        t, v, a.actor, a.code, a.step_limit if a.step_limit is not None else a.limit),
+                           (CODE, STEP_LIMIT_POS, LIM), "实读实物并签发一批新格式指纹", "write"),
+    "migration-resume": Action(lambda t, v, a: migration.advance(
+        t, v, a.actor, a.code, a.step_limit if a.step_limit is not None else a.limit),
+        (CODE, STEP_LIMIT_POS, LIM), "从中断处续跑迁移批次", "write"),
+    "migrate-resume": Action(lambda t, v, a: migration.advance(
+        t, v, a.actor, a.code, a.step_limit if a.step_limit is not None else a.limit),
+        (CODE, STEP_LIMIT_POS, LIM), "从中断处续跑迁移批次", "write"),
+    "migration-status": Action(lambda t, v, a: migration.status(t, a.actor, a.code, after=a.after or "",
+                                                                limit=a.limit, verdict=a.verdict),
+                              (CODE, NEXT_DIGEST, LIM,
+                               Flag("--verdict", choices=("verified", "missing", "changed", "read_error"))),
+                              "查看迁移批次进度与等待复核对象"),
+    "migrate-status": Action(lambda t, v, a: migration.status(t, a.actor, a.code, after=a.after or "",
+                                                                limit=a.limit, verdict=a.verdict),
+                             (CODE, NEXT_DIGEST, LIM,
+                              Flag("--verdict", choices=("verified", "missing", "changed", "read_error"))),
+                             "查看迁移批次进度与等待复核对象"),
+    "migration-ledger": Action(lambda t, v, a: migration.ledger(t, a.actor, after=a.after or "",
+                                                                 limit=a.limit, state=a.state, item=a.item),
+                               (NEXT_DIGEST, LIM, MIG_STATE, AT), "列出已推进与等待有依据复核的对象"),
+    "migrate-ledger": Action(lambda t, v, a: migration.ledger(t, a.actor, after=a.after or "",
+                                                               limit=a.limit, state=a.state, item=a.item),
+                            (NEXT_DIGEST, LIM, MIG_STATE, AT), "列出已推进与等待有依据复核的对象"),
+    "migration-runs": Action(lambda t, v, a: migration.runs(t, a.actor, after=a.after or "", limit=a.limit),
+                             (NEXT_CODE, LIM), "列出指纹迁移批次"),
+    "migrate-runs": Action(lambda t, v, a: migration.runs(t, a.actor, after=a.after or "", limit=a.limit),
+                           (NEXT_CODE, LIM), "列出指纹迁移批次"),
+    "migration-recheck": Action(lambda t, v, a: migration.recheck(
+        t, v, a.actor, a.digest, a.evidence if a.evidence is not None else a.evidence_option),
+                                (HASH, RECHECK_EVIDENCE, EVIDENCE_OPTION),
+                                "凭复核证据重新实物核对并推进凭证", "write"),
+    "migrate-recheck": Action(lambda t, v, a: migration.recheck(
+        t, v, a.actor, a.digest, a.evidence if a.evidence is not None else a.evidence_option),
+                             (HASH, RECHECK_EVIDENCE, EVIDENCE_OPTION),
+                             "凭复核证据重新实物核对并推进凭证", "write"),
+    "migration-policy": Action(lambda t, v, a: migration.policy_view(t, a.actor),
+                               (), "查看新旧指纹写入策略与切换就绪度"),
+    "migrate-policy": Action(lambda t, v, a: migration.policy_view(t, a.actor),
+                             (), "查看新旧指纹写入策略与切换就绪度"),
+    "migration-cutover": Action(lambda t, v, a: migration.cutover(t, a.actor, rollback=a.rollback,
+                                                                reason=a.reason),
+                               (ROLLBACK, CUTOVER_REASON), "全部凭证就绪后停止旧格式新写入", "write"),
+    "migrate-cutover": Action(lambda t, v, a: migration.cutover(t, a.actor, rollback=a.rollback,
+                                                                reason=a.reason),
+                              (ROLLBACK, CUTOVER_REASON), "全部凭证就绪后停止旧格式新写入", "write"),
+    "migration-export": Action(lambda r, v, a, n: migration.export_ledger(r, a.actor, a.output, n),
+                               (LEDGER_OUTPUT,), "导出带自校验的新指纹凭证台账", "external"),
+    "migrate-export": Action(lambda r, v, a, n: migration.export_ledger(r, a.actor, a.output, n),
+                             (LEDGER_OUTPUT,), "导出带自校验的新指纹凭证台账", "external"),
     "reconcile-list": Action(lambda t, v, a: reconcile.inspect(t, v, a.actor, after=a.after or "", limit=a.limit),
                              (NEXT_CODE, LIM), "比较索引和实际保管区"),
     "reconcile-export": Action(lambda t, v, a: reconcile.settle(t, v, a.actor, a.code),
@@ -208,12 +289,22 @@ def parser():
     make = modes.add_parser("describe", help="根据目录内容和已有编目信息生成清单")
     FORM.add(make)
     SOURCE.add(make)
+    FP_FORMAT.add(make)
     verify = modes.add_parser("verify-index", help="核对非活动索引副本")
     SOURCE.add(verify)
     verify.add_argument("--sha256", type=DIGEST)
     verify_file = modes.add_parser("verify-packet", help="凭已核实的交付指纹检查离线文件")
     SOURCE.add(verify_file)
     verify_file.add_argument("digest", type=DIGEST)
+    verify_migration = modes.add_parser("verify-migration", help="离线核对迁移凭证台账与实物")
+    LEDGER_SOURCE = Flag("--source", required=True, type=Path)
+    LEDGER_SOURCE.add(verify_migration)
+    verify_migration.add_argument("--sha256", type=DIGEST)
+    LEDGER_VAULT.add(verify_migration)
+    migration_verify = modes.add_parser("migration-verify", help="离线核对迁移凭证台账与实物（别名）")
+    LEDGER_SOURCE.add(migration_verify)
+    migration_verify.add_argument("--sha256", type=DIGEST)
+    LEDGER_VAULT.add(migration_verify)
     vault = modes.add_parser("vault", help="操作本地保管仓")
     vault.add_argument("--root", required=True, type=Path)
     actions = vault.add_subparsers(dest="action", required=True)
@@ -230,11 +321,14 @@ def parser():
 
 def execute(args, now):
     if args.mode == "describe":
-        return describe.produce(payload(args.input), args.source)
+        fingerprint_format = fp.FORMAT_ALGID if args.fingerprint_format == "algid" else fp.FORMAT_HEX
+        return describe.produce(payload(args.input), args.source, fingerprint_format)
     if args.mode == "verify-index":
         return checkpoint.inspect(args.source, args.sha256)
     if args.mode == "verify-packet":
         return custody.verify(args.source, args.digest)
+    if args.mode in ("verify-migration", "migration-verify"):
+        return migration.verify_ledger(args.source, args.sha256, args.vault)
     registry = Registry(args.root)
     vault = Vault(args.root)
     if args.action == "init":

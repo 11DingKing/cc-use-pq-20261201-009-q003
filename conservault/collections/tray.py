@@ -3,6 +3,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from .. import codec as c
+from ..files import fingerprint as fp
 from ..files import manifest
 from ..registry import audit
 from . import accessions, staff
@@ -37,19 +38,27 @@ def put(registry, vault, actor, draft, raw, source, now):
 
 def stage(desk, vault, actor, draft, document, files):
     staff.require(desk, actor, "restorer", "curator")
+    from . import migration
+    migration.enforce_new_writes(desk, document)
     item = accessions.require_open(desk, document["item"])
     token = c.checksum(document)
+    content_token = fp.content_token(document)
     old = desk.row("SELECT * FROM tray WHERE id=?", (draft,))
     if old:
-        c.required((old["actor"], old["fingerprint"]) == (actor, token),
-                   "draft_conflict", "收件编号已有不同内容")
-        return {**view(old), "replayed": True}
+        if (old["actor"], old["fingerprint"]) == (actor, token):
+            return {**view(old), "replayed": True}
+        old_spec = manifest.declaration(c.decode(old["spec"]))
+        if old["actor"] == actor and fp.content_token(old_spec) == content_token:
+            audit(desk, "draft_representation_replayed", actor, item["code"],
+                  {"draft": draft, "fingerprint": old["fingerprint"]})
+            return {**view(old), "replayed": True, "representation_replayed": True}
+        c.required(False, "draft_conflict", "收件编号已有不同内容")
     c.required(item["head"] == document["parent"], "stale_parent", "收件所依据的版本已更新",
                current=item["head"])
     num_open = desk.row("SELECT count(*) FROM tray WHERE item=? AND state='queued'", (item["code"],))[0]
     c.required(num_open < MAX_OPEN, "tray_capacity", "该件等待处理的来件达到上限")
     for meta in document["files"]:
-        digest = meta["digest"]
+        digest = fp.canonical(meta["digest"])
         stored = desk.row("SELECT held FROM blob WHERE digest=?", (digest,))
         c.required(not stored or not stored["held"], "blob_held", "来件内容已隔离", digest=digest)
         vault.store_blob(digest, files[meta["path"]].bytes_)
@@ -57,7 +66,8 @@ def stage(desk, vault, actor, draft, document, files):
         "INSERT INTO tray(id,item,parent,actor,fingerprint,spec,queued_at,state) VALUES (?,?,?,?,?,?,?,'queued')",
         (draft, item["code"], item["head"], actor, token, c.serialize(document), desk.now),
     )
-    audit(desk, "draft_staged", actor, item["code"], {"draft": draft, "fingerprint": token})
+    audit(desk, "draft_staged", actor, item["code"], {"draft": draft, "fingerprint": token,
+                                                      "digest_format": fp.statement_format(document)})
     return {**view(lookup(desk, draft)), "replayed": False}
 
 
@@ -66,7 +76,7 @@ def existing_content(desk, vault, row):
     c.required(c.checksum(spec) == row["fingerprint"], "draft_integrity", "待入库清单与登记指纹不一致")
     found = {}
     for item in spec["files"]:
-        data = vault.check_blob(item["digest"], item["length"])
+        data = vault.check_blob(fp.canonical(item["digest"]), item["length"])
         found[item["path"]] = SimpleNamespace(bytes_=data, size=len(data))
     return spec, found
 

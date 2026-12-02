@@ -5,8 +5,15 @@ import zipfile
 
 from .. import codec as c
 from ..collections import permissions, staff, transfers
+from . import fingerprint as fp
 from . import packaging, safeio
 from .vault import PACKET_LIMIT
+
+
+def revision_format(desk, packet):
+    row = desk.row("SELECT digest_format FROM revision WHERE item=? AND number=?",
+                   (packet["item"], packet["revision"]))
+    return row["digest_format"] if row is not None else fp.FORMAT_HEX
 
 
 def describe_record(desk, actor, export_id):
@@ -14,10 +21,12 @@ def describe_record(desk, actor, export_id):
     entry = transfers.lookup(desk, export_id)
     c.required(entry["digest"] is not None, "not_ready", "交付尚未建立封存指纹")
     packet = permissions.record(desk, entry["packet"])
+    digest_format = revision_format(desk, packet)
     handoffs = desk.list("SELECT id,completed,digest FROM handoff WHERE export=? ORDER BY id LIMIT 51", (export_id,))
     return {
         "format": 1, "export": export_id, "sha256": entry["digest"], "length": entry["length"],
-        "manifest": packaging.content_manifest(packet, c.decode(packet["selection"])),
+        "fingerprint_format": digest_format,
+        "manifest": packaging.content_manifest(packet, c.decode(packet["selection"]), digest_format),
         "export_state_at_issue": entry["state"], "approval_state_at_issue": packet["state"],
         "history_through": desk.row("SELECT coalesce(max(id),0) FROM audit")[0],
         "handoffs": [dict(row) for row in handoffs[:50]], "more_handoffs": len(handoffs)>50,
@@ -26,7 +35,7 @@ def describe_record(desk, actor, export_id):
 
 def parse_file(raw):
     item = c.data_object(raw, {
-        "path": safeio.relative, "length": c.integer(1, safeio.MAX_FILE), "digest": c.sha,
+        "path": safeio.relative, "length": c.integer(1, safeio.MAX_FILE), "digest": fp.parse_digest,
         "display": c.text(160), "classification": c.options("scan", "preview", "provenance"),
         "derived_from": c.Optional(lambda v: None if v is None else safeio.relative(v), None),
     })
@@ -43,15 +52,18 @@ def bundle_shape(data):
 
 def header(raw):
     expected = c.data_object(raw, {
-        "format": c.integer(1,1), "item": c.identifier, "revision": c.sequence,
+        "format": c.integer(1, 2), "item": c.identifier, "revision": c.sequence,
         "audience": c.options("classroom", "archive"), "packet": c.identifier,
         "files": c.array(parse_file, 1, safeio.MAX_ITEMS),
     })
+    fingerprint_format = fp.FORMAT_BY_MANIFEST[expected["format"]]
     seen = set()
     for spec in expected["files"]:
         folded = spec["path"].casefold()
         c.required(folded not in seen, "archive_layout", "清单路径重复")
         seen.add(folded)
+        c.required(fp.representation(spec["digest"]) == fingerprint_format, "archive_layout",
+                   "清单 format 与指纹表示不一致", path=spec["path"])
         c.required(spec["path"].split("/")[0] == spec["classification"] and "/" in spec["path"],
                    "archive_layout", "分类和归档路径不符")
         if expected["audience"] == "classroom":
@@ -75,5 +87,7 @@ def verify(path, fingerprint):
     return {
         "sha256": value.digest, "length": value.size, "audience": proof["audience"],
         "item": proof["item"], "revision": proof["revision"], "packet": proof["packet"],
+        "manifest_format": proof["format"],
+        "fingerprint_format": fp.FORMAT_BY_MANIFEST[proof["format"]],
         "files": len(proof["files"]), "matches_recorded_fingerprint": True,
     }

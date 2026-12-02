@@ -1,8 +1,14 @@
 from __future__ import annotations
 
 from .. import codec as c
+from ..files import fingerprint as fp
 from ..files import manifest, packaging
 from . import accessions, permissions, staff, transfers
+
+
+def revision_format(desk, item, revision):
+    row = desk.row("SELECT digest_format FROM revision WHERE item=? AND number=?", (item, revision))
+    return row["digest_format"] if row is not None else fp.FORMAT_HEX
 
 
 def audit_feed(desk, actor, *, after, through, limit, subject, action):
@@ -26,14 +32,19 @@ def sealed_manifest(desk, actor, item, revision):
     staff.require(desk, actor)
     row = accessions.revision_record(desk, item, revision)
     files = accessions.material_records(desk, item, revision)
+    digest_format = row["digest_format"] if "digest_format" in row.keys() else fp.FORMAT_HEX
     expected = {
-        "format": 1, "item": item, "parent": row["parent"], "submission": row["identity"], "reason": row["reason"],
-        "files": [{key: component[key] for key in ("path", "classification", "digest", "length", "display", "derived_from")}
+        "format": fp.MANIFEST_FORMAT[digest_format], "item": item, "parent": row["parent"],
+        "submission": row["identity"], "reason": row["reason"],
+        "files": [{key: (fp.render(component[key], digest_format) if key == "digest"
+                         else component[key])
+                   for key in ("path", "classification", "digest", "length", "display", "derived_from")}
                   for component in files],
     }
     canonical = manifest.declaration(expected)
     c.required(c.checksum(canonical) == row["fingerprint"], "manifest_integrity", "历史清单不能重现原封存摘要")
-    return {"sealed": canonical, "revision": revision, "fingerprint": row["fingerprint"]}
+    return {"sealed": canonical, "revision": revision, "fingerprint": row["fingerprint"],
+            "fingerprint_format": digest_format, "manifest_format": canonical["format"]}
 
 
 def compare(desk, actor, item, old, new):
@@ -98,8 +109,10 @@ def verify_copy(desk, actor, export_id, data):
     chosen = c.decode(row["selection"])
     c.required((data.digest, data.size) == (exported["digest"], exported["length"]),
                "packet_integrity", "副本与历史交付指纹不符")
-    packaging.check_archive(data.bytes_, packaging.content_manifest(row, chosen))
+    digest_format = revision_format(desk, row["item"], row["revision"])
+    packaging.check_archive(data.bytes_, packaging.content_manifest(row, chosen, digest_format))
     return {
         "export": export_id, "matches_historical_delivery": True,
         "archive_state": exported["state"], "approval": row["state"], "digest": data.digest,
+        "fingerprint_format": digest_format,
     }

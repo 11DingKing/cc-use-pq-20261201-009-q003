@@ -12,27 +12,32 @@ from pathlib import Path
 from .. import codec as c
 from ..collections import staff
 from ..registry import VERSION
+from . import fingerprint as fp
 from . import manifest, safeio
 
 TABLES = ("item", "staff", "blob", "revision", "material", "packet", "export", "condition",
-          "audit", "handoff", "tray", "scrub", "scrub_member")
+          "audit", "handoff", "tray", "scrub", "scrub_member", "fingerprint_credential",
+          "migration_run", "migration_member", "vault_setting")
 MAX_INDEX = 128 * 1024 * 1024
 
 
 def verify_manifests(db):
     query = (
-        "SELECT r.item,r.number,r.parent,r.identity,r.reason,r.fingerprint,m.path,"
-        "m.classification,m.digest,m.derived_from,m.display,b.length "
+        "SELECT r.item,r.number,r.parent,r.identity,r.reason,r.fingerprint,r.digest_format,"
+        "m.path,m.classification,m.digest,m.derived_from,m.display,b.length "
         "FROM revision r LEFT JOIN material m ON m.item=r.item AND m.revision=r.number "
         "LEFT JOIN blob b ON b.digest=m.digest ORDER BY r.item,r.number,m.path"
     )
     for _revision, group in groupby(db.execute(query), key=lambda row: (row["item"], row["number"])):
         rows = list(group)
         version = rows[0]
+        digest_format = version["digest_format"] if "digest_format" in version.keys() else fp.FORMAT_HEX
         statement = {
-            "format": manifest.FORMAT, "item": version["item"], "parent": version["parent"],
+            "format": fp.MANIFEST_FORMAT.get(digest_format, manifest.FORMAT),
+            "item": version["item"], "parent": version["parent"],
             "submission": version["identity"], "reason": version["reason"],
-            "files": [{key: row[key] for key in ("path","classification","digest","derived_from","display","length")}
+            "files": [{key: (fp.render(row[key], digest_format) if key == "digest" else row[key])
+                       for key in ("path", "classification", "digest", "derived_from", "display", "length")}
                       for row in rows if row["path"] is not None],
         }
         try:

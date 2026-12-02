@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from .. import codec as c
+from ..files import fingerprint as fp
 from . import accessions, staff, tray
 
 
@@ -12,7 +13,7 @@ def planned(desk, actor, draft, limit):
     restricts = {}
     deferred = []
     for entry in spec["files"]:
-        digest = entry["digest"]
+        digest = fp.canonical(entry["digest"])
         current = desk.row("SELECT restricted,held FROM blob WHERE digest=?", (digest,))
         if current and current["held"]:
             deferred.append(entry["path"])
@@ -50,6 +51,7 @@ def planned(desk, actor, draft, limit):
 
 def active_aliases(desk, actor, digest, after, limit):
     staff.require(desk, actor, "curator", "reviewer")
+    digest = fp.canonical(digest)
     blob = desk.row("SELECT * FROM blob WHERE digest=?", (digest,))
     c.required(blob is not None, "blob_missing", "没有该对象")
     packets = []
